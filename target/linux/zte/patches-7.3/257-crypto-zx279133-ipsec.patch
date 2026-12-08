@@ -58,7 +58,7 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +obj-$(CONFIG_CRYPTO_DEV_ZX279133_IPSEC) += zx279133-ipsec.o
 --- /dev/null
 +++ b/drivers/crypto/zte/zx279133-ipsec.c
-@@ -0,0 +1,9282 @@
+@@ -0,0 +1,9394 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX279132 BTTL SEC adaptive multi-queue crypto & TRNG driver
@@ -325,6 +325,7 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +static unsigned int sec_spin_us = 15;
 +static unsigned int sec_arena_kb = 1024;
 +static bool force_mux_pd0;
++static bool sec_arena_cached;
 +
 +module_param_named(spin_us, sec_spin_us, uint, 0644);
 +MODULE_PARM_DESC(spin_us, "PD1 (/dev/zx279133-sec & /dev/crypto) adaptive spin-poll window in us (default: 15)");
@@ -332,6 +333,8 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +MODULE_PARM_DESC(sec_arena_kb, "Default per-fd WC mmap arena size in KiB (default: 1024, range: 64..4096)");
 +module_param(force_mux_pd0, bool, 0444);
 +MODULE_PARM_DESC(force_mux_pd0, "Force userspace /dev/crypto & /dev/zx279133-sec onto shared PD0 1Q-Mux at boot (default: false)");
++module_param_named(arena_cached, sec_arena_cached, bool, 0644);
++MODULE_PARM_DESC(arena_cached, "Map the userspace arena as cacheable normal memory with per-batch DMA sync instead of write-combining (default: false)");
 +
 +enum zx_req_kind {
 +	ZX_REQ_SKCIPHER = 0,
@@ -438,6 +441,9 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +	void *arena_cpu;
 +	dma_addr_t arena_dma;
 +	u32 arena_size;
++	/* 1 = arena 是普通可缓存页 + 常驻 dma_map_single，每批前后手工
++	 * dma_sync；0 = dma_alloc_wc 的 Normal-NC 映射（历史行为）。 */
++	bool arena_cached;
 +	struct zx_sec_batch_scratch *fast_scratch;
 +	atomic_t scratch_busy;
 +	atomic_t active_batches;
@@ -4014,17 +4020,45 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +		return -EINVAL;
 +	}
 +
-+	cpu_addr = dma_alloc_wc(priv->dev, sz, &dma_handle,
-+				GFP_KERNEL | __GFP_ZERO);
-+	if (!cpu_addr) {
-+		mutex_unlock(&ufile->arena_lock);
-+		return -ENOMEM;
++	cpu_addr = NULL;
++	if (READ_ONCE(sec_arena_cached)) {
++		/* 可缓存页 + 常驻 DMA 映射：用户态读写都命中 cache，代价是每批
++		 * 一次 clean/invalidate（见 zx_sec_arena_sync）。1 MiB 需要
++		 * order-8、4 MiB 需要 order-10 连续页，分配不到就退回 WC，
++		 * 只影响性能不影响可用性。 */
++		cpu_addr = alloc_pages_exact(sz, GFP_KERNEL | __GFP_ZERO);
++		if (cpu_addr) {
++			dma_handle = dma_map_single(priv->dev, cpu_addr, sz,
++						    DMA_BIDIRECTIONAL);
++			if (dma_mapping_error(priv->dev, dma_handle)) {
++				free_pages_exact(cpu_addr, sz);
++				cpu_addr = NULL;
++			} else if (unlikely(upper_32_bits(dma_handle) ||
++					    upper_32_bits(dma_handle + sz - 1U))) {
++				dma_unmap_single(priv->dev, dma_handle, sz,
++						 DMA_BIDIRECTIONAL);
++				free_pages_exact(cpu_addr, sz);
++				cpu_addr = NULL;
++			}
++		}
++		if (cpu_addr)
++			ufile->arena_cached = true;
 +	}
-+	if (unlikely(upper_32_bits(dma_handle) ||
-+		     upper_32_bits(dma_handle + sz - 1U))) {
-+		dma_free_wc(priv->dev, sz, cpu_addr, dma_handle);
-+		mutex_unlock(&ufile->arena_lock);
-+		return -EIO;
++
++	if (!cpu_addr) {
++		ufile->arena_cached = false;
++		cpu_addr = dma_alloc_wc(priv->dev, sz, &dma_handle,
++					GFP_KERNEL | __GFP_ZERO);
++		if (!cpu_addr) {
++			mutex_unlock(&ufile->arena_lock);
++			return -ENOMEM;
++		}
++		if (unlikely(upper_32_bits(dma_handle) ||
++			     upper_32_bits(dma_handle + sz - 1U))) {
++			dma_free_wc(priv->dev, sz, cpu_addr, dma_handle);
++			mutex_unlock(&ufile->arena_lock);
++			return -EIO;
++		}
 +	}
 +	memset(cpu_addr, 0, sz);
 +
@@ -4033,6 +4067,55 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +	smp_store_release(&ufile->arena_size, sz);
 +	mutex_unlock(&ufile->arena_lock);
 +	return 0;
++}
++
++/*
++ * arena 用可缓存映射时，每批前后必须手工维护 cache。
++ * 设备只读写 payload 区：AAD 在 zx_sec_format_pd1_slot() 里被拷进
++ * context 静态区，设备不直接读 arena 的 AAD；ops 数组也是 CPU 自己
++ * 拷进 kops 的。所以只需同步 [data_off, +span) 与 sep_dst 的
++ * [dst_off, +span)，不必整块 arena 刷一遍。
++ */
++static void zx_sec_arena_sync(struct zx_sec_ufile *ufile,
++			      const struct zx_sec_op *op, bool to_device)
++{
++	struct zx279133_ipsec_dev *priv = ufile->priv;
++	u32 in_span, out_span, span, dst_off;
++
++	if (unlikely(!ufile->arena_cached))
++		return;
++
++	if (op->dir == ZX_SEC_DIR_DECRYPT) {
++		in_span = op->payload_len + op->tag_len;
++		out_span = op->payload_len;
++	} else {
++		in_span = op->payload_len;
++		out_span = op->payload_len + op->tag_len;
++	}
++	span = max(in_span, out_span);
++
++	if (to_device)
++		dma_sync_single_range_for_device(priv->dev, ufile->arena_dma,
++						 op->data_off, span,
++						 DMA_BIDIRECTIONAL);
++	else
++		dma_sync_single_range_for_cpu(priv->dev, ufile->arena_dma,
++					      op->data_off, span,
++					      DMA_BIDIRECTIONAL);
++
++	if (!(op->flags & ZX_SEC_OP_F_SEP_DST))
++		return;
++	dst_off = op->dst_off;
++	if (dst_off == op->data_off || !out_span)
++		return;
++	if (to_device)
++		dma_sync_single_range_for_device(priv->dev, ufile->arena_dma,
++						 dst_off, out_span,
++						 DMA_BIDIRECTIONAL);
++	else
++		dma_sync_single_range_for_cpu(priv->dev, ufile->arena_dma,
++					      dst_off, out_span,
++					      DMA_BIDIRECTIONAL);
 +}
 +
 +static void zx_pd1_sess_wipe_hw(struct zx279133_ipsec_dev *priv, u32 sess_id)
@@ -4937,6 +5020,12 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +				       &items[op_i], rel_slots[i]);
 +	}
 +
++	/* 可缓存 arena：把 CPU 写进去的明文/AAD 刷到设备可见，必须在
++	 * 敲 doorbell 之前完成（format 阶段还会读一次 arena 的 AAD，
++	 * 但那是本 CPU 自己的写，无需同步）。 */
++	for (i = 0; i < hw_cnt; i++)
++		zx_sec_arena_sync(ufile, &kops[hw_indices[i]], true);
++
 +	wmb();
 +
 +	{
@@ -4969,6 +5058,12 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +
 +	atomic64_add(hw_cnt, &priv->pd1_enqueued);
 +	ret = zx_pd1_wait_completion(priv, &waiter, &poll_hit);
++
++	/* 设备已经把结果写回 arena，读之前必须 invalidate；放在 dma_rmb()
++	 * 之前，保证后续任何对 arena 的读都看到设备写入的内容。
++	 * 超时（ret != 0）时设备可能还在飞，这里只做尽力而为的失效。 */
++	for (i = 0; i < hw_cnt; i++)
++		zx_sec_arena_sync(ufile, &kops[hw_indices[i]], false);
 +
 +	dma_rmb();
 +	atomic64_add(batch_bytes, &priv->pd1_bytes);
@@ -5153,10 +5248,17 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +	mutex_lock(&ufile->arena_lock);
 +	if (ufile->arena_cpu) {
 +		memset(ufile->arena_cpu, 0, ufile->arena_size);
-+		dma_free_wc(priv->dev, ufile->arena_size,
-+			    ufile->arena_cpu, ufile->arena_dma);
++		if (ufile->arena_cached) {
++			dma_unmap_single(priv->dev, ufile->arena_dma,
++					 ufile->arena_size, DMA_BIDIRECTIONAL);
++			free_pages_exact(ufile->arena_cpu, ufile->arena_size);
++		} else {
++			dma_free_wc(priv->dev, ufile->arena_size,
++				    ufile->arena_cpu, ufile->arena_dma);
++		}
 +		ufile->arena_cpu = NULL;
 +		ufile->arena_size = 0;
++		ufile->arena_cached = false;
 +	}
 +	mutex_unlock(&ufile->arena_lock);
 +
@@ -5189,8 +5291,18 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +
 +	vm_flags_clear(vma, VM_MAYEXEC);
 +	mutex_lock(&ufile->arena_lock);
-+	ret = dma_mmap_wc(ufile->priv->dev, vma, ufile->arena_cpu,
-+			  ufile->arena_dma, ufile->arena_size);
++	if (ufile->arena_cached) {
++		/* 与内核线性映射保持同一套属性（Normal WB），因此可以把
++		 * 线性映射的 PFN 直接映进用户态；不能用 remap_pfn_range 的
++		 * 设备路径改属性，否则同一物理页会出现属性冲突。 */
++		vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
++		ret = remap_pfn_range(vma, vma->vm_start,
++				      PFN_DOWN(virt_to_phys(ufile->arena_cpu)),
++				      ufile->arena_size, vma->vm_page_prot);
++	} else {
++		ret = dma_mmap_wc(ufile->priv->dev, vma, ufile->arena_cpu,
++				  ufile->arena_dma, ufile->arena_size);
++	}
 +	mutex_unlock(&ufile->arena_lock);
 +	return ret;
 +}
