@@ -58,7 +58,7 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +obj-$(CONFIG_CRYPTO_DEV_ZX279133_IPSEC) += zx279133-ipsec.o
 --- /dev/null
 +++ b/drivers/crypto/zte/zx279133-ipsec.c
-@@ -0,0 +1,9645 @@
+@@ -0,0 +1,9656 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX279132 BTTL SEC adaptive multi-queue crypto & TRNG driver
@@ -5649,6 +5649,17 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +		if (ret)
 +			return ret;
 +		if (put_user(kop.status, &uop->status))
++			return -EFAULT;
++		return 0;
++	}
++	case ZX_SEC_IOC_QUERY_CAPS: {
++		/* Userspace probes this before handing over a user pointer.  A
++		 * driver without this case answers -ENOTTY and the caller stays
++		 * on the arena path, which is what keeps one binary working on
++		 * both kernel generations. */
++		__u64 caps = ZX_SEC_CAP_USER_PTR;
++
++		if (copy_to_user((__u64 __user *)uarg, &caps, sizeof(caps)))
 +			return -EFAULT;
 +		return 0;
 +	}
