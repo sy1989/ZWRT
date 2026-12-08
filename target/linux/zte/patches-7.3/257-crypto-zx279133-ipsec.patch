@@ -58,7 +58,7 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +obj-$(CONFIG_CRYPTO_DEV_ZX279133_IPSEC) += zx279133-ipsec.o
 --- /dev/null
 +++ b/drivers/crypto/zte/zx279133-ipsec.c
-@@ -0,0 +1,9619 @@
+@@ -0,0 +1,9645 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX279132 BTTL SEC adaptive multi-queue crypto & TRNG driver
@@ -323,12 +323,18 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +static unsigned int coal_pkts = 16;
 +static unsigned int coal_ticks = 16;
 +static unsigned int sec_spin_us = 15;
++/* 自旋窗口按批深缩放：8 条以内用基准值，之后每多 8 条加一个基准窗口，
++ * 最多 8 倍。批越大硬件耗时越长，固定窗口在放大批深后会从"自旋命中"
++ * 翻成"空转满窗口 + 中断睡眠"，那是两头都付。 */
++#define ZX_SEC_SPIN_UNIT	8U
++#define ZX_SEC_SPIN_MULT_MAX	8U
++#define ZX_SEC_SPIN_US_MAX	1000U	/* 缩放后的硬上限，防止参数乱填 */
 +static unsigned int sec_arena_kb = 1024;
 +static bool force_mux_pd0;
 +static bool sec_arena_cached;
 +
 +module_param_named(spin_us, sec_spin_us, uint, 0644);
-+MODULE_PARM_DESC(spin_us, "PD1 (/dev/zx279133-sec & /dev/crypto) adaptive spin-poll window in us (default: 15)");
++MODULE_PARM_DESC(spin_us, "PD1 (/dev/zx279133-sec & /dev/crypto) spin-poll window in us per 8 ops, scaled with batch depth, capped at 8x (default: 15)");
 +module_param(sec_arena_kb, uint, 0644);
 +MODULE_PARM_DESC(sec_arena_kb, "Default per-fd WC mmap arena size in KiB (default: 1024, range: 64..4096)");
 +module_param(force_mux_pd0, bool, 0444);
@@ -4657,7 +4663,9 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +
 +/*
 + * Shared adaptive completion wait for PD1..PD3 dedicated or PD0 1Q-Mux:
-+ *   Phase 1: Microsecond spin-poll (sec_spin_us, default 15 us -> 0 IRQs).
++ *   Phase 1: Microsecond spin-poll, window = sec_spin_us scaled by batch
++ *            depth (8 ops per unit, max 8x; 15 us -> 30 us at 16 ops,
++ *            120 us at 64 ops).
 + *   Phase 2: Dedicated queue IRQ sleep (when sec_irq_ok) or gentle micro-sleep
 + *            poll fallback, with signal-safe uninterruptible DMA drain and
 + *            TOP_RESET_IPSEC recovery on 1.5s hardware hang.
@@ -4666,10 +4674,28 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +				  struct zx_pd1_batch_waiter *waiter,
 +				  bool *out_poll_hit)
 +{
-+	unsigned int spin_win = READ_ONCE(sec_spin_us);
-+	u64 deadline = ktime_get_ns() + (u64)spin_win * 1000ULL;
++	unsigned int spin_win;
++	u64 deadline;
 +	bool poll_hit = false;
 +	int ret = 0;
++
++	/* waiter->rem 进函数时就是批内 op 数，自旋期间会递减，所以先取一次。
++	 * 窗口按批深缩放：sec_spin_us 是"每 8 条"的基准，默认 15us 时 16 条
++	 * 批用 30us、64 条批用 120us。 */
++	{
++		int total = READ_ONCE(waiter->rem);
++		unsigned int mult = 1;
++
++		if (total > (int)ZX_SEC_SPIN_UNIT)
++			mult = ((unsigned int)total + ZX_SEC_SPIN_UNIT - 1U) /
++			       ZX_SEC_SPIN_UNIT;
++		if (mult > ZX_SEC_SPIN_MULT_MAX)
++			mult = ZX_SEC_SPIN_MULT_MAX;
++		spin_win = READ_ONCE(sec_spin_us) * mult;
++		if (spin_win > ZX_SEC_SPIN_US_MAX)
++			spin_win = ZX_SEC_SPIN_US_MAX;
++	}
++	deadline = ktime_get_ns() + (u64)spin_win * 1000ULL;
 +
 +	do {
 +		zx_pd1_poll_proc(priv);
