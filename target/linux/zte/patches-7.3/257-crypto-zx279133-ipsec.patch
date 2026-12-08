@@ -58,7 +58,7 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +obj-$(CONFIG_CRYPTO_DEV_ZX279133_IPSEC) += zx279133-ipsec.o
 --- /dev/null
 +++ b/drivers/crypto/zte/zx279133-ipsec.c
-@@ -0,0 +1,9394 @@
+@@ -0,0 +1,9619 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ZTE ZX279133 / ZX279132 BTTL SEC adaptive multi-queue crypto & TRNG driver
@@ -448,6 +448,10 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +	atomic_t scratch_busy;
 +	atomic_t active_batches;
 +	wait_queue_head_t idle_wq;
++	/* 提交超时后设备可能仍在飞，用户页不能立刻 unpin（否则 UAF），
++	 * 先挂到孤儿链表，下一次提交（设备已复位）或 fd 释放时回收。 */
++	struct list_head pin_orphans;
++	spinlock_t pin_orphan_lock;
 +	DECLARE_BITMAP(sess_owned, ZX_SEC_MAX_SESSIONS);
 +};
 +
@@ -4076,11 +4080,179 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 + * 拷进 kops 的。所以只需同步 [data_off, +span) 与 sep_dst 的
 + * [dst_off, +span)，不必整块 arena 刷一遍。
 + */
++/*
++ * 用户指针直通（ZX_SEC_OP_F_USER_PTR）
++ *
++ * 把调用方的 [uptr, uptr+len) 固定住并做 DMA 映射，硬件直接读写这块内存，
++ * 省掉“用户缓冲区 → arena”的那次 CPU 拷贝。
++ *
++ * 硬件描述符只有 src_phys / src2_phys / dst_phys 三个地址、没有 SG 链表，
++ * 所以这段内存必须物理连续。普通 4 KiB 匿名页几乎必然不连续，调用方应当
++ * 用 hugetlb（memfd_create + MFD_HUGETLB）分配；跨页不连续时返回
++ * -EOPNOTSUPP，让用户态回退到 arena 路径而不是报错。
++ */
++#define ZX_SEC_MAX_PIN_PAGES	32U	/* 128 KiB，远大于一条 TLS 记录 */
++
++struct zx_user_pin {
++	struct page **pages;
++	u32 npages;
++	u32 len;
++	dma_addr_t dma;
++	bool active;
++};
++
++struct zx_user_pin_orphan {
++	struct list_head node;
++	struct zx_user_pin pin;
++};
++
++static int zx_sec_pin_user(struct zx_sec_ufile *ufile, u64 uptr, u32 len,
++			   struct zx_user_pin *pin)
++{
++	struct zx279133_ipsec_dev *priv = ufile->priv;
++	unsigned long start, off;
++	u32 npages, i;
++	phys_addr_t base;
++	void *kaddr;
++	int got;
++
++	if (!len || !uptr)
++		return -EINVAL;
++	if (!access_ok((const void __user *)(uintptr_t)uptr, len))
++		return -EFAULT;
++
++	start = (unsigned long)uptr & PAGE_MASK;
++	off = (unsigned long)uptr - start;
++	npages = DIV_ROUND_UP(off + len, PAGE_SIZE);
++	if (npages > ZX_SEC_MAX_PIN_PAGES)
++		return -EOPNOTSUPP;
++
++	pin->pages = kcalloc(npages, sizeof(*pin->pages), GFP_KERNEL);
++	if (!pin->pages)
++		return -ENOMEM;
++
++	got = pin_user_pages_fast(start, npages, FOLL_WRITE, pin->pages);
++	if (got <= 0) {
++		kfree(pin->pages);
++		pin->pages = NULL;
++		return got ? got : -EFAULT;
++	}
++
++	/* 连续性检查：hugetlb / THP 的 head page 天然覆盖整个 compound 区
++	 * （GUP 对一个大页只返回一个 entry，所以 got 可能小于 npages），
++	 * 其余情况逐页比对 PFN。 */
++	base = page_to_phys(pin->pages[0]);
++	if (PageCompound(pin->pages[0])) {
++		unsigned long span = PAGE_SIZE << compound_order(pin->pages[0]);
++
++		if (off + len > span) {
++			unpin_user_pages(pin->pages, got);
++			kfree(pin->pages);
++			pin->pages = NULL;
++			return -EOPNOTSUPP;
++		}
++	} else {
++		if (got != (int)npages)
++			goto not_contig;
++		for (i = 1; i < npages; i++) {
++			phys_addr_t want = base + (phys_addr_t)i * PAGE_SIZE;
++
++			if (page_to_phys(pin->pages[i]) != want)
++				goto not_contig;
++		}
++	}
++
++	kaddr = page_address(pin->pages[0]);
++	if (!kaddr)
++		goto not_contig;
++
++	pin->dma = dma_map_single(priv->dev, (u8 *)kaddr + off, len,
++				  DMA_BIDIRECTIONAL);
++	if (dma_mapping_error(priv->dev, pin->dma))
++		goto not_contig;
++
++	pin->npages = (u32)got;
++	pin->len = len;
++	pin->active = true;
++	return 0;
++
++not_contig:
++	unpin_user_pages(pin->pages, got);
++	kfree(pin->pages);
++	pin->pages = NULL;
++	return -EOPNOTSUPP;
++}
++
++static void zx_sec_unpin_user(struct zx_sec_ufile *ufile,
++			      struct zx_user_pin *pin, bool dirty)
++{
++	if (!pin->active)
++		return;
++	dma_unmap_single(ufile->priv->dev, pin->dma, pin->len,
++			 DMA_BIDIRECTIONAL);
++	unpin_user_pages_dirty_lock(pin->pages, pin->npages, dirty);
++	kfree(pin->pages);
++	pin->pages = NULL;
++	pin->active = false;
++}
++
++/* 设备状态不确定时不能 unpin：把 pin 移交给 ufile，稍后统一回收。 */
++static int zx_sec_orphan_pin(struct zx_sec_ufile *ufile,
++			     struct zx_user_pin *pin)
++{
++	struct zx_user_pin_orphan *o;
++	unsigned long flags;
++
++	if (!pin->active)
++		return 0;
++	o = kmalloc(sizeof(*o), GFP_ATOMIC);
++	if (!o)
++		return -ENOMEM;
++	o->pin = *pin;
++	pin->active = false;
++	pin->pages = NULL;
++	spin_lock_irqsave(&ufile->pin_orphan_lock, flags);
++	list_add_tail(&o->node, &ufile->pin_orphans);
++	spin_unlock_irqrestore(&ufile->pin_orphan_lock, flags);
++	return 0;
++}
++
++static void zx_sec_reap_orphans(struct zx_sec_ufile *ufile)
++{
++	struct zx_user_pin_orphan *o, *tmp;
++	LIST_HEAD(dead);
++	unsigned long flags;
++
++	spin_lock_irqsave(&ufile->pin_orphan_lock, flags);
++	list_splice_init(&ufile->pin_orphans, &dead);
++	spin_unlock_irqrestore(&ufile->pin_orphan_lock, flags);
++
++	list_for_each_entry_safe(o, tmp, &dead, node) {
++		list_del(&o->node);
++		zx_sec_unpin_user(ufile, &o->pin, true);
++		kfree(o);
++	}
++}
++
 +static void zx_sec_arena_sync(struct zx_sec_ufile *ufile,
-+			      const struct zx_sec_op *op, bool to_device)
++			      const struct zx_sec_op *op,
++			      const struct zx_user_pin *pin,
++			      bool to_device)
 +{
 +	struct zx279133_ipsec_dev *priv = ufile->priv;
 +	u32 in_span, out_span, span, dst_off;
++
++	if (op->flags & ZX_SEC_OP_F_USER_PTR) {
++		/* 用户缓冲区是普通可缓存页，必须整段 clean/invalidate；
++		 * pin 区一次覆盖 in/out 两个方向，不必分两次同步。 */
++		if (to_device)
++			dma_sync_single_for_device(priv->dev, pin->dma,
++						   pin->len, DMA_BIDIRECTIONAL);
++		else
++			dma_sync_single_for_cpu(priv->dev, pin->dma,
++						pin->len, DMA_BIDIRECTIONAL);
++		return;
++	}
 +
 +	if (unlikely(!ufile->arena_cached))
 +		return;
@@ -4472,6 +4644,7 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +	u8 iv_len;
 +	u8 aad_pad_len;
 +	bool sw_done;
++	struct zx_user_pin pin;
 +	struct zx_hw_desc_req hw;
 +};
 +
@@ -4617,15 +4790,18 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +	u32 arena_size = smp_load_acquire(&ufile->arena_size);
 +	u8 *arena_cpu = ufile->arena_cpu;
 +	u32 arena_dma = (u32)ufile->arena_dma;
++	u32 data_dma = arena_dma;
++	u32 data_size = arena_size;
 +	struct zx_pd1_session *sess;
 +	unsigned long flags;
 +	u32 dst_off, in_span, out_span, in_end, out_end, aad_end;
-+	bool sep_dst;
++	bool sep_dst, user_ptr;
 +
 +	if (unlikely(!arena_cpu || !arena_size))
 +		return -ENXIO;
-+	if (unlikely(op->flags & ~ZX_SEC_OP_F_SEP_DST))
++	if (unlikely(op->flags & ~(ZX_SEC_OP_F_SEP_DST | ZX_SEC_OP_F_USER_PTR)))
 +		return -EINVAL;
++	user_ptr = (op->flags & ZX_SEC_OP_F_USER_PTR) != 0;
 +	if (unlikely(op->dir != ZX_SEC_DIR_ENCRYPT &&
 +		     op->dir != ZX_SEC_DIR_DECRYPT))
 +		return -EINVAL;
@@ -4648,6 +4824,38 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +	sep_dst = (op->flags & ZX_SEC_OP_F_SEP_DST) != 0;
 +	dst_off = sep_dst ? op->dst_off : op->data_off;
 +
++	if (user_ptr) {
++		u32 span = op->payload_len + op->tag_len;
++		u32 hi = op->data_off;
++		int rc;
++
++		/* 只有 AES-GCM 数据面走用户指针；CCM/CBC/CTR 的
++		 * 中间态还依赖 arena，直接拒绝让调用方回退。 */
++		if (sess->cipher_alg != ZX_CIPHER_AES_GCM) {
++			zx_pd1_sess_put(priv, op->sess_id);
++			return -EOPNOTSUPP;
++		}
++		if (sep_dst && dst_off > hi)
++			hi = dst_off;
++		if (check_add_overflow(hi, span, &hi)) {
++			zx_pd1_sess_put(priv, op->sess_id);
++			return -EINVAL;
++		}
++		/* pin 从 user_ptr 起算，保证后面的 data_dma + data_off 成立 */
++		rc = zx_sec_pin_user(ufile, op->user_ptr, hi, &item->pin);
++		if (rc) {
++			zx_pd1_sess_put(priv, op->sess_id);
++			return rc;
++		}
++		if (item->pin.dma > 0xFFFFFFFFULL) {
++			zx_sec_unpin_user(ufile, &item->pin, false);
++			zx_pd1_sess_put(priv, op->sess_id);
++			return -ERANGE;
++		}
++		data_dma = (u32)item->pin.dma;
++		data_size = item->pin.len;
++	}
++
 +	if (op->aad_len) {
 +		if (op->aad_len > sess->max_aad_len ||
 +		    check_add_overflow(op->aad_off, (u32)op->aad_len, &aad_end) ||
@@ -4667,9 +4875,9 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +			in_span = max(in_span, out_span);
 +
 +		if (check_add_overflow(op->data_off, in_span, &in_end) ||
-+		    in_end > arena_size ||
++		    in_end > data_size ||
 +		    check_add_overflow(dst_off, out_span, &out_end) ||
-+		    out_end > arena_size)
++		    out_end > data_size)
 +			return -EINVAL;
 +
 +		if (sep_dst && dst_off != op->data_off &&
@@ -4717,7 +4925,7 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +		item->hw.dir = op->dir;
 +		item->hw.cipher_alg = ZX_CIPHER_AES_GCM;
 +		item->hw.cipher_key_len = sess->cipher_key_len;
-+		item->hw.src2_phys = arena_dma + op->data_off;
++		item->hw.src2_phys = data_dma + op->data_off;
 +		item->hw.src_len = op->aad_len;
 +		item->hw.src2_len = (u16)(op->dir ?
 +					  (op->payload_len + op->tag_len) :
@@ -4729,7 +4937,7 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +					    (op->aad_len + op->payload_len) :
 +					    op->payload_len);
 +		item->hw.icv_len = op->tag_len;
-+		item->hw.dst_phys = arena_dma + dst_off;
++		item->hw.dst_phys = data_dma + dst_off;
 +		return 0;
 +	}
 +
@@ -4951,6 +5159,8 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +	bool poll_hit = false;
 +	int ret = 0;
 +
++	/* 上一批超时遗留的用户页，此刻设备已复位，可以安全回收 */
++	zx_sec_reap_orphans(ufile);
 +	atomic_inc(&ufile->active_batches);
 +
 +	for (i = 0; i < count; i++) {
@@ -5024,7 +5234,8 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +	 * 敲 doorbell 之前完成（format 阶段还会读一次 arena 的 AAD，
 +	 * 但那是本 CPU 自己的写，无需同步）。 */
 +	for (i = 0; i < hw_cnt; i++)
-+		zx_sec_arena_sync(ufile, &kops[hw_indices[i]], true);
++		zx_sec_arena_sync(ufile, &kops[hw_indices[i]],
++				  &items[hw_indices[i]].pin, true);
 +
 +	wmb();
 +
@@ -5063,12 +5274,23 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +	 * 之前，保证后续任何对 arena 的读都看到设备写入的内容。
 +	 * 超时（ret != 0）时设备可能还在飞，这里只做尽力而为的失效。 */
 +	for (i = 0; i < hw_cnt; i++)
-+		zx_sec_arena_sync(ufile, &kops[hw_indices[i]], false);
++		zx_sec_arena_sync(ufile, &kops[hw_indices[i]],
++				  &items[hw_indices[i]].pin, false);
 +
 +	dma_rmb();
 +	atomic64_add(batch_bytes, &priv->pd1_bytes);
 +
 +out_put_sessions:
++	for (i = 0; i < count; i++) {
++		if (!items[i].pin.active)
++			continue;
++		/* 超时意味着设备可能还在写这块用户页，此时 unpin 会
++		 * use-after-free；先挂孤儿链表，等下次提交再回收。 */
++		if (ret == -ETIMEDOUT &&
++		    !zx_sec_orphan_pin(ufile, &items[i].pin))
++			continue;
++		zx_sec_unpin_user(ufile, &items[i].pin, true);
++	}
 +	for (i = 0; i < count; i++) {
 +		if (items[i].sess)
 +			zx_pd1_sess_put(priv, items[i].sess_id);
@@ -5223,6 +5445,8 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +	atomic_set(&ufile->scratch_busy, 0);
 +	atomic_set(&ufile->active_batches, 0);
 +	init_waitqueue_head(&ufile->idle_wq);
++	INIT_LIST_HEAD(&ufile->pin_orphans);
++	spin_lock_init(&ufile->pin_orphan_lock);
 +	filp->private_data = ufile;
 +	atomic_inc(&priv->pd1_open_files);
 +	return 0;
@@ -5262,6 +5486,7 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +	}
 +	mutex_unlock(&ufile->arena_lock);
 +
++	zx_sec_reap_orphans(ufile);
 +	kvfree(ufile->fast_scratch);
 +	atomic_dec(&priv->pd1_open_files);
 +	kfree_sensitive(ufile);
@@ -9455,7 +9680,7 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +MODULE_LICENSE("GPL");
 --- /dev/null
 +++ b/include/uapi/linux/zx279133_sec.h
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,194 @@
 +/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
 +/*
 + * Userspace zero-copy offload UAPI for ZTE ZX279133/ZX279132 BTTL SEC
@@ -9513,6 +9738,15 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +
 +/* Optional per-op flags in struct zx_sec_op.flags */
 +#define ZX_SEC_OP_F_SEP_DST	(1U << 0) /* write output to dst_off instead of in-place data_off */
++/*
++ * data_off / dst_off become byte offsets from op->user_ptr instead of arena
++ * offsets, and the driver pins + DMA-maps that user buffer so the engine
++ * reads and writes it in place.  aad_off keeps its arena meaning: the AAD is
++ * always staged into the per-slot context, never DMA'd from user memory.
++ * Only AES-GCM is accepted on this path; anything else returns -EOPNOTSUPP
++ * so the caller can fall back to the arena path.
++ */
++#define ZX_SEC_OP_F_USER_PTR	(1U << 1)
 +
 +/**
 + * struct zx_sec_info - BTTL SEC userspace queue capabilities & WC arena geometry
@@ -9585,7 +9819,9 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 + * @status:      out: per-op completion code (0 = OK, -EBADMSG = auth fail, <0 err)
 + * @iv:          in: 12B GCM nonce in iv[0..11], or 16B RFC3610 CCM / CTR / CBC IV
 + * @user_cookie: in: opaque caller cookie preserved untouched across completion
-+ * @reserved:    must be 0
++ * @user_ptr:    in: base user virtual address when ZX_SEC_OP_F_USER_PTR is
++ *                   set (data_off/dst_off are relative to it)
++ * @reserved:    must be 0 when ZX_SEC_OP_F_USER_PTR is clear
 + */
 +struct zx_sec_op {
 +	__u32 sess_id;
@@ -9600,7 +9836,10 @@ Signed-off-by: OpenWrt ZTE Port <dev@openwrt.org>
 +	__s32 status;
 +	__u8  iv[16];
 +	__u64 user_cookie;
-+	__u64 reserved;
++	union {
++		__u64 user_ptr;	/* in: user VA base when ZX_SEC_OP_F_USER_PTR */
++		__u64 reserved;	/* must be 0 otherwise */
++	};
 +};
 +
 +/* Optional batch flags in struct zx_sec_batch.flags */
